@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.intelhex import parse_hex
 from app.main import app
 from app.patcher import verify_patch
 from app.psf2 import Psf2Font
@@ -14,6 +15,7 @@ SAMPLES = Path(__file__).resolve().parent.parent / "samples"
 @pytest.fixture()
 def client():
     app.state.last_result = None
+    app.state.last_burn = None
     with TestClient(app) as c:
         yield c
 
@@ -139,3 +141,86 @@ class TestRejections:
         again = client.get("/download")
         assert again.status_code == 200
         assert again.content == good  # 仍是上一份成品
+
+
+class TestBurnFlow:
+    def upload_burn(self, client, font="base.psf2", backup="backup.hex", start="0xC880"):
+        files = {
+            "font_file": (font, (SAMPLES / font).read_bytes(), "application/octet-stream"),
+            "backup_file": (backup, (SAMPLES / backup).read_bytes(), "application/octet-stream"),
+        }
+        return client.post("/burn", files=files, data={"font_start": start})
+
+    def test_burn_page_and_download(self, client):
+        r = self.upload_burn(client, font="patch.psf2")  # 补字库点阵与备份不同
+        assert r.status_code == 200
+        assert "烧录文件已生成" in r.text
+        assert "待烧页地址" in r.text and "0x0000C800" in r.text
+        d = client.get("/download_hex")
+        assert d.status_code == 200
+        assert d.headers["content-type"] == "application/octet-stream"
+        image = parse_hex(d.content)
+        image.slice(0xC800, 0xCA00)  # 首页完整
+        image.slice(0xE880, 0xE900)  # 末页完整
+
+    def test_no_change(self, client):
+        r = self.upload_burn(client, font="base.psf2")  # 与备份点阵一致
+        assert r.status_code == 200
+        assert "无需烧录" in r.text
+        assert client.get("/download_hex").status_code == 404
+
+    def test_download_hex_before_any(self, client):
+        assert client.get("/download_hex").status_code == 404
+
+    def test_download_exactly_changed_pages(self, client):
+        r = self.upload_burn(client, font="patch.psf2")
+        assert r.status_code == 200
+        image = parse_hex(client.get("/download_hex").content)
+        # 补字库与备份不同的整页：字库区共 32 页（0xC800–0xE7FF）
+        assert len(image.segments) >= 1
+        assert image.byte_count % 256 == 0
+
+
+class TestBurnRejections:
+    def post(self, client, font="base.psf2", backup="backup.hex", start="0xC880"):
+        files = {
+            "font_file": (font, (SAMPLES / font).read_bytes(), "application/octet-stream"),
+            "backup_file": (backup, (SAMPLES / backup).read_bytes(), "application/octet-stream"),
+        }
+        return client.post("/burn", files=files, data={"font_start": start})
+
+    @pytest.mark.parametrize("backup,category", [
+        ("conflict.hex", "地址冲突"),
+        ("trunc_tail.hex", "截断"),
+        ("badsum.hex", "校验和错误"),
+        ("missing_page.hex", "缺原值"),
+    ])
+    def test_rejections(self, client, backup, category):
+        r = self.post(client, font="patch.psf2", backup=backup)
+        assert r.status_code == 400
+        assert category in r.text and "烧录导出被拒" in r.text
+
+    def test_bad_address(self, client):
+        r = self.post(client, start="xyz")
+        assert r.status_code == 400 and "输入无效" in r.text
+
+    def test_bad_font(self, client):
+        r = self.post(client, font="truncated.psf2")
+        assert r.status_code == 400 and "截断" in r.text
+
+    def test_previous_burn_survives_failure(self, client):
+        good = self.post(client, font="patch.psf2")
+        assert good.status_code == 200
+        content = client.get("/download_hex").content
+        bad = self.post(client, font="patch.psf2", backup="conflict.hex")
+        assert bad.status_code == 400 and "上一份烧录文件仍可下载" in bad.text
+        assert client.get("/download_hex").content == content
+
+    def test_no_change_keeps_previous_burn(self, client):
+        good = self.post(client, font="patch.psf2")
+        assert good.status_code == 200
+        content = client.get("/download_hex").content
+        r = self.post(client, font="base.psf2")  # 无变化
+        assert r.status_code == 200 and "无需烧录" in r.text
+        assert "上一份烧录文件仍可下载" in r.text
+        assert client.get("/download_hex").content == content

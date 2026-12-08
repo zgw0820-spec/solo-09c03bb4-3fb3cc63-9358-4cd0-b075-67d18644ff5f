@@ -3,6 +3,9 @@
 旧工具按字位画图标，新菜单按 Unicode 取字。本页上传底库与补字库
 （只收 16×16 点阵、256 字位、单字符映射的 PSF2），把选中字符的点阵
 换成补字库里的点阵，锁定字位原样保留，相同点阵共用字位。
+
+另附烧录导出：上传修字台生成的 PSF2 与终端 Intel HEX 备份，填写字库
+起始地址，按 256 字节页只导出点阵有变化的整页（页内其余字节取备份原值）。
 """
 from __future__ import annotations
 
@@ -14,10 +17,13 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
+from .burn import BurnError, BurnPlan, build_burn_plan
+from .intelhex import HexError, parse_hex
 from .patcher import PatchFailure, PatchResult, patch_font
 from .psf2 import FontFormatError, Psf2Font
 
-MAX_UPLOAD = 1 << 20  # 单个上传文件上限 1 MiB（正常 PSF2 约 8.7 KiB）
+MAX_UPLOAD = 1 << 20          # PSF2 上传上限 1 MiB（正常字库约 8.7 KiB）
+MAX_HEX_UPLOAD = 32 << 20     # 备份上传上限 32 MiB（含 1 MiB 无关数据的备份约 2.5 MiB）
 SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
 SAMPLE_FILES = {
     "base.psf2": "底库样例（U+4E00–U+4EFF，256 字位，点阵两两不同）",
@@ -25,10 +31,17 @@ SAMPLE_FILES = {
     "shared.psf2": "共享字位样例（10–13、20–21 号字位点阵重复，修补后腾出 4 个空位）",
     "truncated.psf2": "截断样例（点阵数据中途被截断，用于验证拒收）",
     "badmagic.psf2": "坏魔数样例（用于验证拒收）",
+    "backup.hex": "完整烧录备份（字库区 0xC880 起，跨 64 KiB 边界，末页含校准数据）",
+    "missing_page.hex": "缺原值备份（只留字库区，缺少首页前缀与末页校准数据）",
+    "conflict.hex": "地址冲突备份（同一地址写入两个不同字节值）",
+    "trunc_tail.hex": "尾部损坏备份（结束记录前的数据记录被截断）",
+    "badsum.hex": "校验和错误备份（结束记录校验和被改写）",
+    "big_1mib.hex": "性能备份（1 MiB 无关数据 + 字库区，乱序记录）",
 }
 
 app = FastAPI(title="救援终端字库修字台")
 app.state.last_result = None  # 上一份成品：{"bytes", "filename", "time", "stats"}
+app.state.last_burn = None    # 上一份烧录文件：{"bytes", "filename", "time", "plan", "font_name", "backup_name"}
 
 
 # ------------------------------------------------------------------ 输入解析
@@ -72,10 +85,29 @@ def _to_int(token: str) -> int:
     return int(token, 16) if token.lower().startswith("0x") else int(token, 10)
 
 
+def parse_address(text: str) -> int:
+    """字库起始地址：十进制或 0x 十六进制，允许下划线与前后空白。"""
+    token = text.strip().replace("_", "")
+    try:
+        if token.lower().startswith("0x"):
+            return int(token, 16)
+        return int(token, 10)
+    except ValueError:
+        raise PatchFailure(
+            "输入无效",
+            f"无法识别的字库起始地址 {text!r}（支持十进制与 0x 十六进制）",
+        ) from None
+
+
 # ------------------------------------------------------------------ 路由
 @app.get("/", response_class=HTMLResponse)
 async def index() -> str:
     return page("修字台", render_home())
+
+
+@app.get("/burn", response_class=HTMLResponse)
+async def burn_index() -> str:
+    return page("烧录导出", render_burn_home())
 
 
 @app.post("/patch", response_class=HTMLResponse)
@@ -104,7 +136,7 @@ async def do_patch(
         "time": now.strftime("%Y-%m-%d %H:%M:%S"),
         "stats": result,
     }
-    return HTMLResponse(page("修补成功", render_success(result, filename)))
+    return HTMLResponse(page("修补成功", render_success(result, filename, app.state.last_burn)))
 
 
 @app.get("/download")
@@ -113,6 +145,62 @@ async def download() -> Response:
     if last is None:
         return HTMLResponse(
             page("还没有成品", "<p class='err'>尚未生成过成品字库，请先在<a href='/'>修字台</a>完成一次修补。</p>"),
+            status_code=404,
+        )
+    return Response(
+        content=last["bytes"],
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{last["filename"]}"'},
+    )
+
+
+@app.post("/burn", response_class=HTMLResponse)
+async def do_burn(
+    font_file: UploadFile = File(...),
+    backup_file: UploadFile = File(...),
+    font_start: str = Form(""),
+) -> HTMLResponse:
+    """烧录导出：新 PSF2 + 终端备份 + 字库起始地址 → 只含变化页的 Intel HEX。"""
+    try:
+        font_data = await read_upload(font_file, "字库", MAX_UPLOAD)
+        backup_data = await read_upload(backup_file, "备份", MAX_HEX_UPLOAD)
+        font = Psf2Font.parse(font_data, name=f"字库 {font_file.filename or ''}".strip())
+        if not font_start.strip():
+            raise PatchFailure("输入无效", "请填写字库起始地址（十进制或 0x 十六进制）")
+        start = parse_address(font_start)
+        image = parse_hex(backup_data, name=f"备份 {backup_file.filename or ''}".strip())
+        plan = build_burn_plan(b"".join(font.bitmaps), image, start)
+    except (FontFormatError, PatchFailure, HexError, BurnError) as exc:
+        return HTMLResponse(
+            page("烧录导出被拒", render_burn_failure(exc.category, exc.detail)), status_code=400
+        )
+
+    if plan.no_change:
+        # 没有变化：不出新文件，页面明确提示无需烧录；上一份烧录文件保留可下载
+        return HTMLResponse(page("无需烧录", render_burn_no_change(plan)))
+
+    now = datetime.now()
+    filename = f"burn_{start:08X}_{now:%Y%m%d_%H%M%S}.hex"
+    app.state.last_burn = {
+        "bytes": plan.hex_bytes,
+        "filename": filename,
+        "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "plan": plan,
+        "font_name": font_file.filename or "",
+        "backup_name": backup_file.filename or "",
+    }
+    return HTMLResponse(page("烧录文件已生成", render_burn_success(plan, filename)))
+
+
+@app.get("/download_hex")
+async def download_hex() -> Response:
+    last = app.state.last_burn
+    if last is None:
+        return HTMLResponse(
+            page(
+                "还没有烧录文件",
+                "<p class='err'>尚未生成过烧录文件，请先在<a href='/burn'>烧录导出</a>生成。</p>",
+            ),
             status_code=404,
         )
     return Response(
@@ -147,12 +235,12 @@ async def sample_file(filename: str) -> Response:
     return FileResponse(path, media_type="application/octet-stream", filename=filename)
 
 
-async def read_upload(upload: UploadFile, label: str) -> bytes:
+async def read_upload(upload: UploadFile, label: str, limit: int = MAX_UPLOAD) -> bytes:
     data = await upload.read()
     if not data:
         raise PatchFailure("输入无效", f"{label}没有收到文件内容")
-    if len(data) > MAX_UPLOAD:
-        raise PatchFailure("输入无效", f"{label}文件过大（{len(data)} 字节，上限 {MAX_UPLOAD} 字节）")
+    if len(data) > limit:
+        raise PatchFailure("输入无效", f"{label}文件过大（{len(data)} 字节，上限 {limit} 字节）")
     return data
 
 
@@ -185,7 +273,7 @@ nav a {{ margin-right: 1rem; }}
 </style>
 </head>
 <body>
-<nav><a href="/">修字台</a><a href="/download">下载当前成品</a><a href="/samples">样库目录</a></nav>
+<nav><a href="/">修字台</a><a href="/burn">烧录导出</a><a href="/download">下载当前成品</a><a href="/samples">样库目录</a></nav>
 {body}
 </body>
 </html>"""
@@ -232,10 +320,11 @@ def render_home() -> str:
 <li><a href="/samples/truncated.psf2">truncated.psf2</a>：截断样例（点阵数据被截断，用于验证拒收）</li>
 <li><a href="/samples/badmagic.psf2">badmagic.psf2</a>：坏魔数样例（用于验证拒收）</li>
 </ul>
+<p><a href="/burn">烧录导出：PSF2 + Intel HEX 备份 → 只含变化页的烧录文件</a></p>
 {last_result_block()}"""
 
 
-def render_success(result: PatchResult, filename: str) -> str:
+def render_success(result: PatchResult, filename: str, burn=None) -> str:
     rows = "".join(
         f"<tr><td>{esc(m.char)}</td><td>U+{ord(m.char):04X}</td>"
         f"<td>{m.old_pos}</td><td>{m.new_pos}</td></tr>"
@@ -247,6 +336,11 @@ def render_success(result: PatchResult, filename: str) -> str:
         if result.moves
         else "<p class='note'>没有字符改动字位。</p>"
     )
+    burn_hint = (
+        f"<p>上一份烧录文件仍可下载：<a href='/download_hex'>{esc(burn['filename'])}</a>（{esc(burn['time'])}）</p>"
+        if burn
+        else ""
+    )
     locked_text = "、".join(map(str, result.locked)) if result.locked else "无"
     return f"""<h1 class='ok'>修补成功</h1>
 <table>
@@ -257,8 +351,10 @@ def render_success(result: PatchResult, filename: str) -> str:
 <tr><th>锁定字位</th><td>{esc(locked_text)}</td></tr>
 </table>
 <p><a href="/download"><button>下载成品 {esc(filename)}</button></a></p>
+<p><a href="/burn">用这份成品生成烧录文件 →</a></p>
 <p class='note'>成品仍是 16×16、256 字位、单字符映射的 PSF2，可再作底库继续修补；
 按字位和按字符读回的点阵均已通过本次修补校验。</p>
+{burn_hint}
 {moves_table}
 <p><a href="/">返回修字台</a></p>"""
 
@@ -274,3 +370,103 @@ def render_failure(category: str, detail: str) -> str:
 <p class='err'>{esc(detail)}</p>
 {keep}
 <p><a href="/">返回修字台</a></p>"""
+
+
+def render_burn_home() -> str:
+    last = app.state.last_burn
+    if last is None:
+        current = "<p class='note'>当前没有可下载的烧录文件。</p>"
+    else:
+        plan: BurnPlan = last["plan"]
+        current = (
+            f"<h2>当前烧录文件</h2><p>生成时间：{esc(last['time'])}　"
+            f"<a href='/download_hex'>下载 {esc(last['filename'])}</a></p>"
+            f"<p>字库区 0x{plan.font_start:08X}–0x{plan.font_end - 1:08X}，"
+            f"变化 {plan.changed_bytes} 字节，导出 {len(plan.pages)} 页（{plan.export_bytes} 字节）。</p>"
+        )
+    font_hint = app.state.last_result
+    prefill = ""
+    if font_hint:
+        prefill = (
+            f"<p class='note'>当前成品 {esc(font_hint['filename'])} 可直接作为“字库”上传："
+            f"<a href='/download'>下载</a>。</p>"
+        )
+    return f"""<h1>烧录导出</h1>
+<p>检修员上传修字台生成的 PSF2 与终端的 Intel HEX 备份，填写字库在终端地址空间中的起始地址。
+烧录器按对齐的 256 字节页擦写：本页按字位顺序把 8192 字节点阵铺入字库区，
+只导出点阵有变化的整页，页内其余字节（例如同页的校准数据）一律照备份原值保留。</p>
+<form method="post" action="/burn" enctype="multipart/form-data">
+<fieldset><legend>输入（字库为 PSF2；备份只收 00、01、04 型记录）</legend>
+<label>修字台生成的 PSF2</label><input type="file" name="font_file" required>
+<label>终端 Intel HEX 备份</label><input type="file" name="backup_file" required>
+<label>字库起始地址（终端地址空间，十进制或 0x 十六进制）</label>
+<input type="text" name="font_start" value="0xC880" required>
+</fieldset>
+<button type="submit">生成烧录文件</button>
+</form>
+{prefill}
+<h2>拒收与报错</h2>
+<p class="note">备份记录截断、校验和有误、同一地址的字节值冲突、只含不支持类型的记录、
+缺少 01 型结束记录，以及字库区或待烧页缺原值时，都会标出错处并拒绝本次导出；
+拒绝不影响上一份烧录文件。</p>
+<h2>样件</h2>
+<ul>
+<li><a href="/samples/backup.hex">backup.hex</a>：完整备份（字库区 0xC880 起，跨 64 KiB 边界，末页含校准数据）</li>
+<li><a href="/samples/missing_page.hex">missing_page.hex</a>：缺原值（只留字库区，缺页面邻接字节）</li>
+<li><a href="/samples/conflict.hex">conflict.hex</a>：同一地址两个不同字节值</li>
+<li><a href="/samples/trunc_tail.hex">trunc_tail.hex</a>：尾部数据记录被截断</li>
+<li><a href="/samples/badsum.hex">badsum.hex</a>：校验和错误</li>
+<li><a href="/samples/big_1mib.hex">big_1mib.hex</a>：1 MiB 无关数据 + 字库区，用于实测耗时与内存</li>
+</ul>
+{current}"""
+
+
+def render_burn_success(plan: BurnPlan, filename: str) -> str:
+    rows = "".join(
+        f"<tr><td>{i + 1}</td><td>0x{p.start:08X}–0x{p.start + plan.page_size - 1:08X}</td>"
+        f"<td>{p.changed_bytes}</td><td>{plan.page_size}</td></tr>"
+        for i, p in enumerate(plan.pages)
+    )
+    return f"""<h1 class='ok'>烧录文件已生成</h1>
+<table>
+<tr><th>字库区</th><td>0x{plan.font_start:08X}–0x{plan.font_end - 1:08X}（8192 字节）</td></tr>
+<tr><th>点阵变化字节数</th><td>{plan.changed_bytes}</td></tr>
+<tr><th>待烧页数</th><td>{len(plan.pages)}（每页 {plan.page_size} 字节，共 {plan.export_bytes} 字节）</td></tr>
+<tr><th>字库区跨 64 KiB 边界</th><td>{"是" if (plan.font_start >> 16) != ((plan.font_end - 1) >> 16) else "否"}</td></tr>
+</table>
+<h2>待烧页地址</h2>
+<table><tr><th>#</th><th>页地址</th><th>页内变化字节</th><th>导出字节</th></tr>{rows}</table>
+<p><a href="/download_hex"><button>下载烧录文件 {esc(filename)}</button></a></p>
+<p class='note'>烧录文件为 Intel HEX：只含上列整页，页内字库以外的字节取备份原值；
+写入时先擦除整页，再按 00 型数据记录写入。</p>
+<p><a href="/burn">返回烧录导出</a>　<a href="/">返回修字台</a></p>"""
+
+
+def render_burn_no_change(plan: BurnPlan) -> str:
+    last = app.state.last_burn
+    keep = (
+        f"<p>上一份烧录文件仍可下载：<a href='/download_hex'>{esc(last['filename'])}</a>"
+        f"（{esc(last['time'])}）</p>"
+        if last
+        else ""
+    )
+    return f"""<h1 class='ok'>无需烧录</h1>
+<p>字库区 0x{plan.font_start:08X}–0x{plan.font_end - 1:08X} 的 8192 字节点阵与备份逐字节一致，
+没有点阵变化的页，因此不生成烧录文件。</p>
+<p class='note'>上传的备份已经包含这份字库；若只想复核，可直接比对按字位读回的点阵。</p>
+{keep}
+<p><a href="/burn">返回烧录导出</a></p>"""
+
+
+def render_burn_failure(category: str, detail: str) -> str:
+    last = app.state.last_burn
+    keep = (
+        f"<p>上一份烧录文件仍可下载：<a href='/download_hex'>{esc(last['filename'])}</a>"
+        f"（{esc(last['time'])}）</p>"
+        if last
+        else "<p class='note'>尚没有生成过烧录文件。</p>"
+    )
+    return f"""<h1 class='err'>烧录导出被拒：{esc(category)}</h1>
+<p class='err'>{esc(detail)}</p>
+{keep}
+<p><a href="/burn">返回烧录导出</a></p>"""
